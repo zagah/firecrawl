@@ -1,12 +1,13 @@
 import { AxiosError } from "axios";
 import { config } from "../../config";
 import { load } from "cheerio"; // rustified
-import { URL } from "url";
+import { URL } from "node:url";
 import { getLinksFromSitemap } from "./sitemap";
-import robotsParser, { Robot } from "robots-parser";
+import type { Robot } from "robots-parser";
+import robotsParser from "robots-parser";
 import { getURLDepth } from "./utils/maxDepthUtils";
 import { logger as _logger } from "../../lib/logger";
-import { redisEvictConnection } from "../../services/redis";
+import { crawlStateStore } from "../../lib/crawl-state-store";
 import { extractLinks } from "@mendable/firecrawl-rs";
 import {
   fetchRobotsTxt,
@@ -14,7 +15,7 @@ import {
   isUrlAllowedByRobots,
 } from "../../lib/robots-txt";
 import { ScrapeJobTimeoutError } from "../../lib/error";
-import { ScrapeOptions } from "../../controllers/v2/types";
+import type { ScrapeOptions } from "../../controllers/v2/types";
 import { filterLinks, filterUrl } from "@mendable/firecrawl-rs";
 import { extractBaseDomain } from "../../lib/url-utils";
 import {
@@ -37,7 +38,8 @@ interface FilterResult {
   denialReason?: string;
 }
 
-enum DenialReason {
+/** @public filterLinks also reads the members by key, which knip cannot see. */
+export enum DenialReason {
   DEPTH_LIMIT = "This URL exceeds the maximum crawl depth you configured. The URL's depth (number of path segments) is greater than the maxDepth parameter. To crawl this URL, increase the maxDepth value in your crawl request.",
   EXCLUDE_PATTERN = "This URL's path matches one of the regex patterns you provided in the excludePaths parameter. URLs matching excludePaths are intentionally skipped during crawling. If this URL should be crawled, adjust your excludePaths patterns.",
   INCLUDE_PATTERN = "This URL's path does not match any of the regex patterns you provided in the includePaths parameter. When includePaths is specified, only URLs matching at least one pattern are crawled. If this URL should be crawled, add a matching pattern to includePaths or remove the includePaths restriction.",
@@ -51,17 +53,31 @@ enum DenialReason {
   NON_WEB_PROTOCOL = "This URL uses a non-web protocol (such as mailto:, tel:, ftp:, ssh:, file:, or telnet:) that Firecrawl cannot scrape. Firecrawl only supports HTTP and HTTPS protocols.",
 }
 
+const DENIAL_REASON_BY_KEY: ReadonlyMap<string, DenialReason> = new Map(
+  Object.entries(DenialReason),
+);
+
+function normalizeSitemapUrl(url: string): string {
+  let normalized = url.replace(/^https?:\/\//, "").replace(/^www\./, "");
+  if (normalized.endsWith("/")) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
 interface FilterLinksResult {
-  links: string[];
+  links: Array<string>;
   denialReasons: Map<string, string>;
+  /** The links robots.txt disallows. */
+  robotsBlocked: Array<string>;
 }
 
 export class WebCrawler {
   private jobId: string;
   private initialUrl: string;
   private baseUrl: string;
-  private includes: string[];
-  private excludes: string[];
+  private includes: Array<string>;
+  private excludes: Array<string>;
   private maxCrawledLinks: number;
   private maxCrawledDepth: number;
   private visited: Set<string> = new Set();
@@ -82,6 +98,7 @@ export class WebCrawler {
   private maxDiscoveryDepth: number | undefined;
   private currentDiscoveryDepth: number;
   private zeroDataRetention: boolean;
+  public readonly usOnly: boolean;
   private location?: ScrapeOptions["location"];
   private headers?: Record<string, string>;
   private robotsUserAgent?: string;
@@ -94,8 +111,8 @@ export class WebCrawler {
     baseUrl,
     includes,
     excludes,
-    maxCrawledLinks = 10000,
-    limit = 10000,
+    maxCrawledLinks = 10_000,
+    limit = 10_000,
     generateImgAltText = false,
     maxCrawledDepth = 10,
     allowBackwardCrawling = false,
@@ -106,6 +123,7 @@ export class WebCrawler {
     maxDiscoveryDepth,
     currentDiscoveryDepth,
     zeroDataRetention,
+    usOnly,
     location,
     headers,
     robotsUserAgent,
@@ -114,8 +132,8 @@ export class WebCrawler {
     jobId: string;
     initialUrl: string;
     baseUrl?: string;
-    includes?: string[];
-    excludes?: string[];
+    includes?: Array<string>;
+    excludes?: Array<string>;
     maxCrawledLinks?: number;
     limit?: number;
     generateImgAltText?: boolean;
@@ -128,6 +146,7 @@ export class WebCrawler {
     maxDiscoveryDepth?: number;
     currentDiscoveryDepth?: number;
     zeroDataRetention?: boolean;
+    usOnly?: boolean;
     location?: ScrapeOptions["location"];
     headers?: Record<string, string>;
     robotsUserAgent?: string;
@@ -152,6 +171,7 @@ export class WebCrawler {
     this.ignoreRobotsTxt = ignoreRobotsTxt ?? false;
     this.regexOnFullURL = regexOnFullURL ?? false;
     this.zeroDataRetention = zeroDataRetention ?? false;
+    this.usOnly = usOnly ?? false;
     this.logger = _logger.child({
       crawlId: this.jobId,
       module: "WebCrawler",
@@ -171,7 +191,7 @@ export class WebCrawler {
   }
 
   public async filterLinks(
-    sitemapLinks: string[],
+    sitemapLinks: Array<string>,
     limit: number,
     maxDepth: number,
     fromMap: boolean = false,
@@ -194,19 +214,23 @@ export class WebCrawler {
           `This URL was not crawled because the maximum discovery depth (${this.maxDiscoveryDepth}) has been reached. Discovery depth counts how many 'hops' from the starting URL a page is. To crawl more pages, increase the maxDiscoveryDepth value in your crawl request.`,
         );
       });
-      return { links: [], denialReasons };
+      return { links: [], denialReasons, robotsBlocked: [] };
     }
 
     // If the initial URL is a sitemap.xml, skip filtering
     if (this.initialUrl.endsWith("sitemap.xml") && fromMap) {
-      return { links: sitemapLinks.slice(0, limit), denialReasons };
+      return {
+        links: sitemapLinks.slice(0, limit),
+        denialReasons,
+        robotsBlocked: [],
+      };
     }
 
     try {
       const res = await filterLinks({
         links: sitemapLinks,
-        limit: isFinite(limit) ? limit : undefined,
-        maxDepth: maxDepth,
+        limit: Number.isFinite(limit) ? limit : undefined,
+        maxDepth,
         baseUrl: this.baseUrl,
         initialUrl: this.initialUrl,
         regexOnFullUrl: this.regexOnFullURL,
@@ -232,14 +256,15 @@ export class WebCrawler {
         const excincPath = this.regexOnFullURL ? key : urlPath;
 
         switch (value) {
-          case "DEPTH_LIMIT":
+          case "DEPTH_LIMIT": {
             const depth = getURLDepth(key);
             fancyDenialReasons.set(
               key,
               `This URL exceeds the maximum crawl depth you configured. The URL's depth is ${depth}, but maxDepth is set to ${maxDepth}. To crawl this URL, increase the maxDepth value in your crawl request.`,
             );
             break;
-          case "EXCLUDE_PATTERN":
+          }
+          case "EXCLUDE_PATTERN": {
             const matchingExclude = this.excludes.find(p => {
               try {
                 return new RegExp(p).test(excincPath);
@@ -252,13 +277,14 @@ export class WebCrawler {
               `This URL's path ("${excincPath}") matches the exclude pattern "${matchingExclude ?? "(unknown)"}" you provided in the excludePaths parameter. URLs matching excludePaths are intentionally skipped during crawling. If this URL should be crawled, adjust your excludePaths patterns.`,
             );
             break;
+          }
           case "INCLUDE_PATTERN":
             fancyDenialReasons.set(
               key,
               `This URL's path ("${excincPath}") does not match any of the regex patterns you provided in the includePaths parameter: [${this.includes.map(p => `"${p}"`).join(", ")}]. When includePaths is specified, only URLs matching at least one pattern are crawled. If this URL should be crawled, add a matching pattern to includePaths or remove the includePaths restriction.`,
             );
             break;
-          case "BACKWARD_CRAWLING":
+          case "BACKWARD_CRAWLING": {
             const initialPath = describeCrawlScope(
               getCrawlScope(this.initialUrl),
             );
@@ -267,18 +293,20 @@ export class WebCrawler {
               `This URL's path ("${urlPath}") is outside the initial URL's path hierarchy ("${initialPath}"), and backward crawling is disabled. By default, Firecrawl only crawls URLs that are 'below' or 'within' the starting URL path. To crawl this URL, either set allowBackwardCrawling: true or set crawlEntireDomain: true to crawl the entire domain.`,
             );
             break;
-          case "FILE_TYPE":
+          }
+          case "FILE_TYPE": {
             const extension = key.split("?")[0].split(".").pop()?.toLowerCase();
             fancyDenialReasons.set(
               key,
               `This URL points to a file with extension ".${extension}" that Firecrawl does not crawl. Firecrawl automatically skips non-document file extensions like .png, .jpg, .mp4, .zip, .css, .js, etc. to focus on web pages with textual content.`,
             );
             break;
+          }
           default:
             // Use the static enum message for other cases
             fancyDenialReasons.set(
               key,
-              DenialReason[value as keyof typeof DenialReason] ?? value,
+              DENIAL_REASON_BY_KEY.get(value) ?? value,
             );
         }
       });
@@ -296,8 +324,11 @@ export class WebCrawler {
       return {
         links: res.links,
         denialReasons: fancyDenialReasons,
+        robotsBlocked: Object.keys(res.denialReasons).filter(
+          link => res.denialReasons[link] === "ROBOTS_TXT",
+        ),
       };
-    } catch (error) {
+    } catch (error: unknown) {
       this.logger.error("Error filtering links in Rust, falling back to JS", {
         error,
         method: "filterLinks",
@@ -311,7 +342,7 @@ export class WebCrawler {
         let url: URL;
         try {
           url = new URL(link.trim(), this.baseUrl);
-        } catch (error) {
+        } catch (error: unknown) {
           this.logger.debug(`Error processing link: ${link}`, {
             link,
             error,
@@ -390,28 +421,15 @@ export class WebCrawler {
           }
         }
 
-        // Normalize the initial URL and the link to account for www and non-www versions
-        const normalizedInitialUrl = new URL(this.initialUrl);
-        let normalizedLink;
+        let normalizedLink: URL;
         try {
           normalizedLink = new URL(link);
-        } catch (_) {
+        } catch {
           if (config.FIRECRAWL_DEBUG_FILTER_LINKS) {
             this.logger.debug(`${link} URL PARSE FAIL`);
           }
           return false;
         }
-        const initialHostname = normalizedInitialUrl.hostname.replace(
-          /^www\./,
-          "",
-        );
-        const linkHostname = normalizedLink.hostname.replace(/^www\./, "");
-
-        // Ensure the protocol and hostname match, and the path starts with the initial URL's path
-        // commented to able to handling external link on allowExternalContentLinks
-        // if (linkHostname !== initialHostname) {
-        //   return false;
-        // }
 
         if (!this.allowBackwardCrawling) {
           if (!isWithinCrawlScope(normalizedLink.pathname, scope)) {
@@ -428,12 +446,8 @@ export class WebCrawler {
           }
         }
 
-        const isAllowed = this.isRobotsAllowed(
-          link,
-          this.ignoreRobotsTxt || skipRobots,
-        );
         // Check if the link is disallowed by robots.txt
-        if (!isAllowed) {
+        if (!skipRobots && !this.isRobotsAllowed(link)) {
           this.logger.debug(`Link disallowed by robots.txt: ${link}`, {
             method: "filterLinks",
             link,
@@ -441,10 +455,7 @@ export class WebCrawler {
           if (config.FIRECRAWL_DEBUG_FILTER_LINKS) {
             this.logger.debug(`${link} ROBOTS FAIL`);
           }
-          denialReasons.set(
-            link,
-            `This URL is blocked by the website's robots.txt file, which instructs crawlers not to access this page. Firecrawl respects robots.txt by default. To crawl this URL anyway, set ignoreRobotsTxt: true in your crawl request (note: this may violate the website's crawling policies).`,
-          );
+          denialReasons.set(link, DenialReason.ROBOTS_TXT);
           return false;
         }
 
@@ -467,7 +478,13 @@ export class WebCrawler {
       })
       .slice(0, limit);
 
-    return { links: filteredLinks, denialReasons };
+    return {
+      links: filteredLinks,
+      denialReasons,
+      robotsBlocked: [...denialReasons.keys()].filter(
+        link => denialReasons.get(link) === DenialReason.ROBOTS_TXT,
+      ),
+    };
   }
 
   public async getRobotsTxt(
@@ -486,21 +503,23 @@ export class WebCrawler {
         skipTlsVerification,
       });
 
+      const fetchRobotsOptions: Parameters<typeof fetchRobotsTxt>[0] = {
+        url: this.robotsTxtUrl,
+        zeroDataRetention: this.zeroDataRetention,
+        location: this.location,
+        usOnly: this.usOnly,
+        skipTlsVerification,
+      };
+      if (this.robotsUserAgent) {
+        fetchRobotsOptions.headers = {
+          ...this.headers,
+          "User-Agent": this.robotsUserAgent,
+        };
+        fetchRobotsOptions.skipCache = true;
+      }
+
       const { content: robotsTxt, url } = await fetchRobotsTxt(
-        {
-          url: this.robotsTxtUrl,
-          zeroDataRetention: this.zeroDataRetention,
-          location: this.location,
-          ...(this.robotsUserAgent
-            ? {
-                headers: {
-                  ...this.headers,
-                  "User-Agent": this.robotsUserAgent,
-                },
-                skipCache: true,
-              }
-            : {}),
-        },
+        fetchRobotsOptions,
         this.jobId,
         this.logger,
         abort,
@@ -515,11 +534,11 @@ export class WebCrawler {
       });
 
       return robotsTxt;
-    } catch (error) {
+    } catch (error: unknown) {
       this.logger.debug("Failed to fetch robots.txt", {
         method: "getRobotsTxt",
         initialUrl: this.initialUrl,
-        error: error.message,
+        error: error instanceof Error ? error.message : String(error),
       });
       throw error;
     }
@@ -542,7 +561,7 @@ export class WebCrawler {
       robotsTxtUrl: this.robotsTxtUrl,
       robotsTxtLength: txt.length,
       sitemapsFound: sitemaps.length,
-      sitemaps: sitemaps,
+      sitemaps,
       crawlDelay: this.robotsCrawlDelay,
     });
   }
@@ -552,10 +571,10 @@ export class WebCrawler {
   }
 
   public async tryGetSitemap(
-    urlsHandler: (urls: string[]) => unknown,
+    urlsHandler: (urls: Array<string>) => void | Promise<void>,
     fromMap: boolean = false,
     onlySitemap: boolean = false,
-    timeout: number = 120000,
+    timeout: number = 120_000,
     abort?: AbortSignal,
     mock?: string,
     maxAge: number = SITEMAP_MAX_AGE,
@@ -573,32 +592,26 @@ export class WebCrawler {
     let leftOfLimit = this.limit;
     let deliveredCount = 0;
 
-    const normalizeUrl = (url: string) => {
-      url = url.replace(/^https?:\/\//, "").replace(/^www\./, "");
-      if (url.endsWith("/")) {
-        url = url.slice(0, -1);
-      }
-      return url;
-    };
-
-    const _urlsHandler = async (urls: string[]) => {
+    const _urlsHandler = async (urls: Array<string>) => {
       this.logger.debug("urlsHandler invoked");
       if (fromMap && onlySitemap) {
         deliveredCount += urls.length;
-        return await urlsHandler(urls);
+        await urlsHandler(urls);
       } else {
-        let filteredLinksResult = await this.filterLinks(
+        const filteredLinksResult = await this.filterLinks(
           [...new Set(urls)],
           leftOfLimit,
           this.maxCrawledDepth,
           fromMap,
           fromMap,
         );
-        let filteredLinks = filteredLinksResult.links;
+        const filteredLinks = filteredLinksResult.links;
         leftOfLimit -= filteredLinks.length;
-        const pipeline = redisEvictConnection.pipeline();
+        const pipeline = (await crawlStateStore(this.jobId)).pipeline();
 
-        const normalizedUrls = filteredLinks.map(url => normalizeUrl(url));
+        const normalizedUrls = filteredLinks.map(url =>
+          normalizeSitemapUrl(url),
+        );
         normalizedUrls.forEach(normalizedUrl => {
           pipeline.sadd("sitemap:" + this.jobId + ":links", normalizedUrl);
         });
@@ -613,22 +626,20 @@ export class WebCrawler {
             results[index][1] === 1,
         );
 
-        await redisEvictConnection.expire(
-          "sitemap:" + this.jobId + ":links",
-          3600,
-          "NX",
-        );
+        await (
+          await crawlStateStore(this.jobId)
+        ).expire("sitemap:" + this.jobId + ":links", 3600, "NX");
 
         if (uniqueURLs.length > 0) {
           deliveredCount += uniqueURLs.length;
-          return await urlsHandler(uniqueURLs);
+          await urlsHandler(uniqueURLs);
         }
       }
     };
 
     let timeoutHandle: NodeJS.Timeout;
     const timeoutController = new AbortController();
-    const timeoutPromise = new Promise((_, reject) => {
+    const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => {
         timeoutController.abort();
         reject(new Error("Sitemap fetch timeout"));
@@ -638,14 +649,14 @@ export class WebCrawler {
       ? AbortSignal.any([abort, timeoutController.signal])
       : timeoutController.signal;
 
-    let count = 0;
+    let count: number;
     try {
       const robotsSitemaps = this.robots.getSitemaps();
       this.logger.debug("Attempting to fetch sitemap links", {
         method: "tryGetSitemap",
         initialUrl: this.initialUrl,
         robotsSitemapsCount: robotsSitemaps.length,
-        robotsSitemaps: robotsSitemaps,
+        robotsSitemaps,
         hasRobotsTxt: this.robotsTxt.length > 0,
       });
 
@@ -680,12 +691,12 @@ export class WebCrawler {
         return linkCount;
       };
 
-      count = (await Promise.race([fetchSources(), timeoutPromise]).finally(
+      count = await Promise.race([fetchSources(), timeoutPromise]).finally(
         () => {
           clearTimeout(timeoutHandle);
         },
-      )) as number;
-    } catch (error) {
+      );
+    } catch (error: unknown) {
       if (error instanceof Error && error.message === "Sitemap fetch timeout") {
         this.logger.warn("Sitemap fetch timed out", {
           method: "tryGetSitemap",
@@ -704,22 +715,22 @@ export class WebCrawler {
     try {
       if (count > 0) {
         if (
-          await redisEvictConnection.sadd(
+          await (
+            await crawlStateStore(this.jobId)
+          ).sadd(
             "sitemap:" + this.jobId + ":links",
-            normalizeUrl(this.initialUrl),
+            normalizeSitemapUrl(this.initialUrl),
           )
         ) {
-          urlsHandler([this.initialUrl]);
+          await urlsHandler([this.initialUrl]);
         }
         count++;
       }
 
-      await redisEvictConnection.expire(
-        "sitemap:" + this.jobId + ":links",
-        3600,
-        "NX",
-      );
-    } catch (error) {
+      await (
+        await crawlStateStore(this.jobId)
+      ).expire("sitemap:" + this.jobId + ":links", 3600, "NX");
+    } catch (error: unknown) {
       this.logger.error("Error dispatching initial URL after sitemap fetch", {
         method: "tryGetSitemap",
         error,
@@ -729,13 +740,17 @@ export class WebCrawler {
     return count;
   }
 
-  public async filterURL(href: string, url: string): Promise<FilterResult> {
+  public async filterURL(
+    href: string,
+    url: string,
+    skipRobots: boolean = false,
+  ): Promise<FilterResult> {
     return await filterUrl({
-      href: href,
-      url: url,
+      href,
+      url,
       baseUrl: this.baseUrl,
       excludes: this.excludes,
-      ignoreRobotsTxt: this.ignoreRobotsTxt,
+      ignoreRobotsTxt: this.ignoreRobotsTxt || skipRobots,
       robotsTxt: this.robotsTxt,
       robotsUserAgent: this.robotsUserAgent,
       allowExternalContentLinks: this.allowExternalContentLinks,
@@ -745,9 +760,9 @@ export class WebCrawler {
 
   private async extractLinksFromHTMLRust(html: string, url: string) {
     const links = await extractLinks(html);
-    const filteredLinks: string[] = [];
+    const filteredLinks: Array<string> = [];
     for (const link of links) {
-      const filterResult = await this.filterURL(link, url);
+      const filterResult = await this.filterURL(link, url, true);
       if (filterResult.allowed && filterResult.url) {
         filteredLinks.push(filterResult.url);
       }
@@ -756,17 +771,17 @@ export class WebCrawler {
   }
 
   private async extractLinksFromHTMLCheerio(html: string, url: string) {
-    let links: string[] = [];
+    let links: Array<string> = [];
 
     const $ = load(html);
     for (let i = 0; i < $("a").length; i++) {
       const element = $("a")[i];
       let href = $(element).attr("href");
       if (href) {
-        if (href.match(/^https?:\/[^\/]/)) {
+        if (href.match(/^https?:\/[^/]/)) {
           href = href.replace(/^https?:\//, "$&/");
         }
-        const filterResult = await this.filterURL(href, url);
+        const filterResult = await this.filterURL(href, url, true);
         if (filterResult.allowed && filterResult.url) {
           links.push(filterResult.url);
         }
@@ -791,9 +806,9 @@ export class WebCrawler {
   }
 
   private async extractLinksFromMarkdownContent(text: string, url: string) {
-    const filteredLinks: string[] = [];
+    const filteredLinks: Array<string> = [];
     for (const link of extractLinksFromMarkdown(text, url)) {
-      const filterResult = await this.filterURL(link, url);
+      const filterResult = await this.filterURL(link, url, true);
       if (filterResult.allowed && filterResult.url) {
         filteredLinks.push(filterResult.url);
       }
@@ -817,14 +832,14 @@ export class WebCrawler {
             .map(x => {
               try {
                 return new URL(x, url).href;
-              } catch (e) {
+              } catch {
                 return null;
               }
             })
-            .filter(x => x !== null) as string[],
+            .filter(x => x !== null),
         ),
       ];
-    } catch (error) {
+    } catch (error: unknown) {
       this.logger.warn(
         "Failed to call html-transformer! Falling back to cheerio...",
         {
@@ -838,17 +853,16 @@ export class WebCrawler {
     return await this.extractLinksFromHTMLCheerio(html, url);
   }
 
-  private isRobotsAllowed(
-    url: string,
-    ignoreRobotsTxt: boolean = false,
-  ): boolean {
-    return ignoreRobotsTxt
-      ? true
-      : isUrlAllowedByRobots(
-          url,
-          this.robots,
-          this.robotsUserAgent ? [this.robotsUserAgent] : undefined,
-        );
+  /** Checks the crawl's robots.txt, honoring ignoreRobotsTxt. */
+  public isRobotsAllowed(url: string): boolean {
+    return (
+      this.ignoreRobotsTxt ||
+      isUrlAllowedByRobots(
+        url,
+        this.robots,
+        this.robotsUserAgent ? [this.robotsUserAgent] : undefined,
+      )
+    );
   }
 
   public isFile(url: string): boolean {
@@ -885,7 +899,7 @@ export class WebCrawler {
     try {
       const urlWithoutQuery = url.split("?")[0].toLowerCase();
       return fileExtensions.some(ext => urlWithoutQuery.endsWith(ext));
-    } catch (error) {
+    } catch (error: unknown) {
       this.logger.error(`Error processing URL in isFile`, {
         method: "isFile",
         error,
@@ -896,7 +910,7 @@ export class WebCrawler {
 
   private async tryFetchSitemapLinks(
     url: string,
-    urlsHandler: (urls: string[]) => unknown,
+    urlsHandler: (urls: Array<string>) => void | Promise<void>,
     abort?: AbortSignal,
     mock?: string,
     maxAge?: number,
@@ -928,6 +942,7 @@ export class WebCrawler {
           maxAge,
           zeroDataRetention: this.zeroDataRetention,
           location: this.location,
+          usOnly: this.usOnly,
           headers: this.headers,
         },
         this.logger,
@@ -936,7 +951,7 @@ export class WebCrawler {
         abort,
         mock,
       );
-    } catch (error) {
+    } catch (error: unknown) {
       if (error instanceof ScrapeJobTimeoutError) {
         throw error;
       } else {
@@ -986,16 +1001,16 @@ export class WebCrawler {
                     urls.filter(link => {
                       try {
                         const linkUrl = new URL(link);
-                        // Match on a DNS-label boundary. A bare endsWith also
-                        // accepts sibling hosts that merely share a suffix of the
-                        // final label — evilcrm.danetcomm.co.il "ends with"
-                        // crm.danetcomm.co.il — which would pull an unrelated
-                        // host into this crawl. Real child subdomains still pass.
+                        // Match on a DNS-label boundary so sibling hosts that
+                        // share a suffix of the final label are excluded while
+                        // real child subdomains still pass.
                         return (
                           linkUrl.hostname === hostname ||
                           linkUrl.hostname.endsWith(`.${hostname}`)
                         );
-                      } catch {}
+                      } catch {
+                        return false;
+                      }
                     }),
                   );
                 },
@@ -1003,6 +1018,7 @@ export class WebCrawler {
                 maxAge,
                 zeroDataRetention: this.zeroDataRetention,
                 location: this.location,
+                usOnly: this.usOnly,
                 headers: this.headers,
               },
               this.logger,
@@ -1011,7 +1027,7 @@ export class WebCrawler {
               abort,
               mock,
             );
-          } catch (error) {
+          } catch (error: unknown) {
             if (error instanceof ScrapeJobTimeoutError) {
               throw error;
             } else {
@@ -1023,7 +1039,7 @@ export class WebCrawler {
           }
         }
       }
-    } catch (error) {
+    } catch (error: unknown) {
       if (error instanceof ScrapeJobTimeoutError) {
         throw error;
       } else {
@@ -1047,6 +1063,7 @@ export class WebCrawler {
             maxAge,
             zeroDataRetention: this.zeroDataRetention,
             location: this.location,
+            usOnly: this.usOnly,
             headers: this.headers,
           },
           this.logger,
@@ -1055,7 +1072,7 @@ export class WebCrawler {
           abort,
           mock,
         );
-      } catch (error) {
+      } catch (error: unknown) {
         if (error instanceof ScrapeJobTimeoutError) {
           throw error;
         } else {
@@ -1075,6 +1092,7 @@ export class WebCrawler {
                 maxAge,
                 zeroDataRetention: this.zeroDataRetention,
                 location: this.location,
+                usOnly: this.usOnly,
                 headers: this.headers,
               },
               this.logger,

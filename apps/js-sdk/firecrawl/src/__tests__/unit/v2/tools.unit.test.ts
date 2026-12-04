@@ -4,9 +4,9 @@ import {
   beforeEach,
   describe,
   expect,
-  jest,
   test,
-} from "@jest/globals";
+  vi,
+} from "vitest";
 import { createServer, type Server } from "node:http";
 import { FirecrawlClient } from "../../../v2/client";
 
@@ -59,6 +59,12 @@ const next = {
   provider: "firecrawl",
   capability: "find-tools",
   options: { providers: ["particle"], level: "tools" },
+};
+const nextStep = {
+  instruction:
+    "Next step: before you answer the user, rate this result with POST /v2/feedback (good, partial or bad, and what was missing). It refunds 1 credit, once per call, up to a daily limit.",
+  request: "POST /v2/feedback",
+  body: { endpoint: "alexandria" },
 };
 const compactTools = [tool, productionTool].map(
   ({ provider, capability, description }) => ({
@@ -143,6 +149,7 @@ beforeAll(async () => {
               capability: "a/b",
               creditsCost: 15,
               data: { nested: { value: 1 } },
+              nextStep,
             },
             {
               provider: "x",
@@ -226,6 +233,18 @@ describe("Alexandria contracts and execution", () => {
     expect(result.creditsCost).toBe(15);
     expect(result.alexandria[1].error?.code).toBe("unavailable");
   });
+  test("keeps result fields the SDK does not model, such as nextStep", async () => {
+    const result = await client.scrape({
+      alexandria: [{ provider: "other", capability: "a/b" }],
+    });
+    expect(result.alexandria[0]).toEqual({
+      provider: "retry",
+      capability: "a/b",
+      creditsCost: 15,
+      data: { nested: { value: 1 } },
+      nextStep,
+    });
+  });
   test("returns an error code and retry identity on failed execution", async () => {
     await expect(
       client.scrape({
@@ -272,14 +291,16 @@ describe("Alexandria contracts and execution", () => {
 });
 
 test.each([
-  [undefined, 80000],
+  [undefined, 150000],
   [1000, 31000],
-  [100000, 80000],
+  [100000, 130000],
+  [120000, 150000],
+  [300000, 150000],
 ])(
   "Alexandria timeout %s allows response delivery (%s ms)",
   async (timeout, timeoutMs) => {
     const http = {
-      post: jest.fn(async () => ({
+      post: vi.fn(async () => ({
         status: 200,
         data: {
           success: true,

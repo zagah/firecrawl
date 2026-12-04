@@ -20,6 +20,7 @@ from pydantic import (
     ValidationError,
     model_serializer,
     model_validator,
+    StringConstraints,
 )
 
 # Suppress pydantic warnings about schema field shadowing
@@ -297,11 +298,14 @@ class ProductPrice(BaseModel):
 
 
 class ProductAvailability(BaseModel):
-    """Availability information for a product or variant."""
+    """Availability information for a product or variant.
+
+    ``in_stock`` is None when the page doesn't state stock.
+    """
 
     model_config = {"extra": "allow", "populate_by_name": True}
 
-    in_stock: bool = Field(alias="inStock")
+    in_stock: Optional[bool] = Field(default=None, alias="inStock")
     text: Optional[str] = None
 
 
@@ -329,6 +333,9 @@ class ProductVariant(BaseModel):
 
     id: Optional[str] = None
     sku: Optional[str] = None
+    gtin: Optional[str] = None
+    mpn: Optional[str] = None
+    condition: Optional[Literal["new", "used", "refurbished", "damaged"]] = None
     title: Optional[str] = None
     values: Optional[Dict[str, Any]] = None
     price: Optional[ProductPrice] = None
@@ -622,11 +629,10 @@ SourceOption = Union[str, Source]
 class Category(BaseModel):
     """Configuration for a search category.
 
-    Categories narrow ordinary **web search**. They do not switch `search()` to
-    a different index.
+    Most categories narrow ordinary **web search**; "developer" and "gov" switch
+    `search()` to their own index.
 
     Supported categories:
-    - "github": Restrict web results to github.com (a `site:` filter)
     - "research": Restrict web results to a fixed list of ~14 academic
       *websites* (arxiv.org, pubmed.ncbi.nlm.nih.gov, nature.com, science.org,
       ieee.org, sciencedirect.com, biorxiv.org, medrxiv.org, ...). This is a
@@ -635,6 +641,11 @@ class Category(BaseModel):
     - "pdf": Filter results to PDF files (adds filetype:pdf to search)
     - "developer": Developer-index results (issues, pull requests, READMEs and
       documentation) served in `web`; cannot be combined with other categories
+    - "gov": Government Index results served in `web`; cannot be combined
+      with other categories
+
+    The "github" category is removed. Use "developer" for GitHub issues, pull
+    requests and READMEs.
 
     .. warning::
        ``categories=["research"]`` is **not** Firecrawl's research paper index.
@@ -696,6 +707,7 @@ class JsonFormat(Format):
     type: Literal["json"] = "json"
     prompt: Optional[str] = None
     schema: Optional[Any] = None
+    # Deprecated: use the top-level ScrapeOptions.check_prompt_injection.
     check_prompt_injection: Optional[bool] = None
 
 
@@ -754,6 +766,18 @@ class QueryFormat(Format):
     mode: Optional[Literal["freeform", "directQuote"]] = None
 
 
+VideoMaxResolution = Literal[
+    "144p", "240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"
+]
+
+
+class VideoFormat(Format):
+    """Configuration for video format. max_resolution caps the rendition height; omit it for best quality."""
+
+    type: Literal["video"] = "video"
+    max_resolution: Optional[VideoMaxResolution] = None
+
+
 FormatOption = Union[
     Dict[str, Any],
     FormatString,
@@ -764,6 +788,7 @@ FormatOption = Union[
     QuestionFormat,
     HighlightsFormat,
     QueryFormat,
+    VideoFormat,
     Format,
 ]
 
@@ -917,6 +942,12 @@ class ScrapeOptions(BaseModel):
     min_age: Optional[int] = None
     store_in_cache: Optional[bool] = None
     lockdown: Optional[bool] = None
+    # Scans the page content for prompt injection with any format except
+    # rawBase64, before LLM-backed formats run. A detection fails the scrape.
+    # Adds 4 credits when the check scans the whole page.
+    check_prompt_injection: Optional[bool] = Field(
+        default=None, alias="checkPromptInjection"
+    )
     redact_pii: Optional[Union[bool, RedactPIIOptions]] = Field(
         default=None, alias="redactPII"
     )
@@ -953,6 +984,21 @@ class ScrapeOptions(BaseModel):
 # Parse accepts a strict subset of scrape options; unsupported fields are
 # rejected by parse-specific request preparation.
 ParseOptions = ScrapeOptions
+
+
+ParseFormatKind = Union[Literal["document", "image"], str]
+
+
+class ParseFormat(BaseModel):
+    """A file format accepted by the parse endpoint."""
+
+    model_config = {"populate_by_name": True}
+
+    format: str
+    kind: ParseFormatKind
+    extensions: List[str]
+    mime_types: List[str] = Field(alias="mimeTypes")
+    available: bool
 
 
 class ScrapeRequest(BaseModel):
@@ -1011,12 +1057,14 @@ class CrawlResponse(BaseModel):
 class CrawlJob(BaseModel):
     """Crawl job status and progress data."""
 
+    id: Optional[str] = None
     status: Literal["scraping", "completed", "failed", "cancelled"]
     total: int = 0
     completed: int = 0
     credits_used: int = 0
     expires_at: Optional[datetime] = None
     next: Optional[str] = None
+    warning: Optional[str] = None
     data: List[Document] = []
 
 
@@ -1092,10 +1140,14 @@ class DiscoveredTool(ExchangeSearchResult):
 
 
 class FindToolsData(BaseModel):
-    level: Literal["providers", "groups", "tools"]
+    model_config = {"populate_by_name": True}
+
+    level: Literal["categories", "providers", "groups", "tools"]
     items: List[Dict[str, Any]]
     total: int
     next: Optional[Dict[str, Any]] = None
+    # Meta calls are not scored, so this token is optional to keep.
+    feedback_token: Optional[str] = Field(default=None, alias="feedbackToken")
 
 
 class AlexandriaCall(BaseModel):
@@ -1124,6 +1176,8 @@ class AlexandriaScrapeResult(BaseModel):
     records: Optional[int] = None
     upstream_status: Optional[int] = Field(default=None, alias="upstreamStatus")
     recorded_at: Optional[str] = Field(default=None, alias="recordedAt")
+    # Opaque token for alexandria_feedback. Absent under zero data retention.
+    feedback_token: Optional[str] = Field(default=None, alias="feedbackToken")
     error: Optional[AlexandriaError] = None
 
     @property
@@ -1138,6 +1192,96 @@ class AlexandriaScrapeData(BaseModel):
     request_id: Optional[str] = None
     alexandria: List[AlexandriaScrapeResult] = Field(default_factory=list)
     credits_cost: Union[int, float] = Field(default=0, alias="creditsCost")
+
+
+AlexandriaFeedbackRating = Literal["good", "partial", "bad"]
+_FeedbackToken = Annotated[str, Field(min_length=1, max_length=1024)]
+_FeedbackText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class AlexandriaCallRating(BaseModel):
+    """Rating for one Alexandria call, identified by its feedback token."""
+
+    model_config = {"extra": "forbid"}
+
+    token: _FeedbackToken
+    rating: AlexandriaFeedbackRating
+
+
+class AlexandriaRequestedWebsite(BaseModel):
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    url: str
+    requested_functionality: _FeedbackText = Field(alias="requestedFunctionality")
+
+
+class AlexandriaProviderFeedback(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    name: str
+    issue: Literal["missing_provider", "insufficient_coverage", "provider_unavailable", "other"]
+    why: _FeedbackText
+
+
+class AlexandriaCapabilityFeedback(BaseModel):
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    name: str
+    provider: str
+    issue: Literal[
+        "new_capability_request",
+        "missing_capability",
+        "insufficient_functionality",
+        "incorrect_result",
+        "execution_error",
+        "other",
+    ]
+    why: _FeedbackText
+    requested_functionality: Optional[_FeedbackText] = Field(default=None, alias="requestedFunctionality")
+
+    @model_validator(mode="after")
+    def _require_functionality_for_new_capability(self):
+        if self.issue == "new_capability_request" and self.requested_functionality is None:
+            raise ValueError("requested_functionality is required for new_capability_request")
+        return self
+
+
+class AlexandriaFeedbackRequest(BaseModel):
+    """Feedback for Alexandria calls.
+
+    ``tokens`` lists the calls the session-level ``rating`` covers (at most 20,
+    newest last). ``call_ratings`` rates individual calls (at most 20); a token there
+    need not also be in ``tokens``.
+    """
+
+    model_config = {"extra": "forbid", "populate_by_name": True}
+
+    rating: AlexandriaFeedbackRating
+    requested_website: AlexandriaRequestedWebsite = Field(alias="requestedWebsite")
+    rationale: _FeedbackText
+    objective: Optional[_FeedbackText] = None
+    provider_feedback: Optional[List[AlexandriaProviderFeedback]] = Field(
+        default=None, alias="providerFeedback", max_length=20
+    )
+    capability_feedback: Optional[List[AlexandriaCapabilityFeedback]] = Field(
+        default=None, alias="capabilityFeedback", max_length=20
+    )
+    tokens: Optional[List[_FeedbackToken]] = Field(default=None, max_length=20)
+    call_ratings: Optional[List[AlexandriaCallRating]] = Field(
+        default=None, alias="callRatings", max_length=20
+    )
+    integration: Optional[str] = None
+    origin: Optional[str] = None
+
+
+class AlexandriaFeedbackResponse(BaseModel):
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+    success: bool = True
+    feedback_id: Optional[str] = Field(default=None, alias="feedbackId")
+    credits_refunded: Optional[Union[int, float]] = Field(default=None, alias="creditsRefunded")
+    # Tokens that failed verification (expired, other team, or forged).
+    rejected_tokens: Optional[int] = Field(default=None, alias="rejectedTokens")
 
 
 class MapDocument(Document):
@@ -1743,6 +1887,10 @@ class AgentResponse(BaseModel):
     id: Optional[str] = None
     status: Optional[Literal["processing", "completed", "failed"]] = None
     data: Optional[Any] = None
+    # Best-effort result on a failed run; never a completed `data` value.
+    partial: Optional[Any] = None
+    partial_schema_valid: Optional[bool] = Field(default=None, alias="partialSchemaValid")
+    stop_reason: Optional[str] = Field(default=None, alias="stopReason")
     error: Optional[str] = None
     # Deliberately a plain str, not a Literal: this is server-provided and new
     # models ship without an SDK release, so a narrow type turns an unknown
@@ -1836,6 +1984,9 @@ class AgentThreadRun(BaseModel):
     message: Optional[str] = None
     # Only present when the request asked for include_data.
     data: Optional[Any] = None
+    partial: Optional[Any] = None
+    partial_schema_valid: Optional[bool] = Field(default=None, alias="partialSchemaValid")
+    stop_reason: Optional[str] = Field(default=None, alias="stopReason")
     suggestions: Optional[List[AgentSuggestion]] = None
     pending_approval: Optional[PendingApproval] = Field(
         default=None, alias="pendingApproval"
@@ -1886,7 +2037,12 @@ class AgentTraceError(BaseModel):
     """Structured error attached to terminal/error trace events."""
 
     code: Literal[
-        "cancelled", "credit_limit_reached", "parent_finished", "refused", "internal"
+        "cancelled",
+        "credit_limit_reached",
+        "insufficient_credits",
+        "parent_finished",
+        "refused",
+        "internal",
     ]
     source: Literal["agent", "tool", "billing", "system"]
     retryable: bool
@@ -2047,6 +2203,9 @@ class AgentTraceResponse(BaseModel):
     credits_used: Optional[int] = Field(default=None, alias="creditsUsed")
     active_browser_sessions: Optional[List[AgentTraceActiveBrowserSession]] = Field(
         default=None, alias="activeBrowserSessions"
+    )
+    zero_data_retention: Optional[bool] = Field(
+        default=None, alias="zeroDataRetention"
     )
     error: Optional[str] = None
 
@@ -2388,6 +2547,62 @@ class DeveloperSearchResponse(BaseModel):
     sources: Optional[List[DeveloperSearchSourceStatus]] = None
 
 
+GovSearchCourtType = Literal[
+    "federal-supreme",
+    "federal-appellate",
+    "federal-district",
+    "federal-bankruptcy",
+    "federal-special",
+    "military",
+    "state-supreme",
+    "state-appellate",
+    "state-trial",
+    "state-special",
+    "state-attorney-general",
+]
+
+GovSearchSource = Literal["web", "gov"]
+
+
+class GovSearchRequest(BaseModel):
+    """Request for the Government Index search endpoint."""
+
+    model_config = {"populate_by_name": True}
+
+    query: str
+    k: Optional[int] = Field(default=None, ge=1, le=100)
+    jurisdiction: Optional[str] = None
+    court: Optional[str] = None
+    court_type: Optional[GovSearchCourtType] = Field(default=None, alias="courtType")
+    cites: Optional[Union[str, Annotated[List[str], Field(max_length=32)]]] = None
+    domain: Optional[str] = None
+    sources: Optional[List[GovSearchSource]] = None
+
+
+class GovSearchResult(SearchResultWeb):
+    """A Government Index result with the index's labels; a label the index does not have is None."""
+
+    model_config = {"populate_by_name": True}
+
+    jurisdiction: Optional[str] = None
+    court: Optional[str] = None
+    court_type: Optional[str] = Field(default=None, alias="courtType")
+    cites: Optional[List[str]] = None
+    cited_as: Optional[List[str]] = Field(default=None, alias="citedAs")
+    lang: Optional[str] = None
+    updated_at: Optional[int] = Field(default=None, alias="updatedAt")
+
+
+class GovSearchData(BaseModel):
+    web: Optional[List[SearchResultWeb]] = None
+    gov: Optional[List[GovSearchResult]] = None
+
+
+class GovSearchResponse(BaseModel):
+    success: bool
+    data: GovSearchData
+
+
 class SearchRequest(BaseModel):
     """Request for search operations."""
 
@@ -2478,6 +2693,19 @@ class LinkResult(BaseModel):
 SearchResult = LinkResult
 
 
+class SkillCard(BaseModel):
+    """Short skill card returned by the skills search source."""
+
+    model_config = {"extra": "ignore"}
+
+    id: str
+    name: str
+    description: str
+    source: Literal["official", "provider"]
+    provider: Optional[str] = None
+    similarity: Optional[float] = None
+
+
 class SearchData(BaseModel):
     """Search results grouped by source type."""
 
@@ -2487,6 +2715,7 @@ class SearchData(BaseModel):
     news: Optional[List[Union[SearchResultNews, Document]]] = None
     images: Optional[List[Union[SearchResultImages, Document]]] = None
     tools: Optional[List[DiscoveredTool]] = None
+    skills: Optional[List[SkillCard]] = None
 
     @property
     def data(self):
@@ -2499,7 +2728,9 @@ class SearchData(BaseModel):
             parts.append(f".images ({len(self.images)} results)")
         if self.tools:
             parts.append(f".tools ({len(self.tools)} results)")
-        available = ", ".join(parts) if parts else ".web, .news, .images, or .tools"
+        if self.skills:
+            parts.append(f".skills ({len(self.skills)} results)")
+        available = ", ".join(parts) if parts else ".web, .news, .images, .tools, or .skills"
         raise AttributeError(
             f"SearchData has no '.data'. Results are grouped by source: {available}"
         )
@@ -2544,11 +2775,18 @@ class JobStatus(BaseModel):
 class CrawlError(BaseModel):
     """A crawl error."""
 
+    model_config = {"populate_by_name": True}
+
     id: str
     timestamp: Optional[datetime] = None
     url: str
     code: Optional[str] = None
     error: str
+    # Set when the page needs provider terms accepted first:
+    # {"type": "accept_terms", "terms", "version", "url"}.
+    requires_action: Optional[Dict[str, Any]] = Field(
+        default=None, alias="requiresAction"
+    )
 
 
 class CrawlErrorsResponse(BaseModel):

@@ -54,6 +54,8 @@ from .v2.types import (
     QuestionFormat,
     HighlightsFormat,
     QueryFormat,
+    VideoFormat,
+    VideoMaxResolution,
     FormatOption,
     SearchRequest,
     SearchResultWeb,
@@ -69,6 +71,12 @@ from .v2.types import (
     DeveloperSearchRepoStatus,
     DeveloperSearchSourceStatus,
     DeveloperSearchResponse,
+    GovSearchCourtType,
+    GovSearchSource,
+    GovSearchRequest,
+    GovSearchResult,
+    GovSearchData,
+    GovSearchResponse,
     
     # Action types
     WaitAction,
@@ -154,6 +162,8 @@ __all__ = [
     'QuestionFormat',
     'HighlightsFormat',
     'QueryFormat',
+    'VideoFormat',
+    'VideoMaxResolution',
     'FormatOption',
     'SearchRequest',
     'SearchResultWeb',
@@ -169,6 +179,12 @@ __all__ = [
     'DeveloperSearchRepoStatus',
     'DeveloperSearchSourceStatus',
     'DeveloperSearchResponse',
+    'GovSearchCourtType',
+    'GovSearchSource',
+    'GovSearchRequest',
+    'GovSearchResult',
+    'GovSearchData',
+    'GovSearchResponse',
     
     # Action types
     'WaitAction',

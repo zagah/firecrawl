@@ -1,30 +1,36 @@
+import type { Logger } from "winston";
 import { config } from "../../config";
 import { withZeroDataRetention } from "../../lib/otel-tracer";
 import { shutdownTracing } from "../../otel";
 import { logger as _logger } from "../../lib/logger";
 import { jobDurationSeconds } from "../../lib/job-metrics";
+import { storedZeroDataRetention } from "../../lib/request-context";
 import { processJobInternal } from "./scrape-worker";
-import { NuQJob } from "./nuq";
+import type { NuQJob } from "./nuq";
+import type { ScrapeJobData } from "../../types";
 import { register } from "prom-client";
 import Express from "express";
-import { initializeBlocklist } from "../../scraper/WebScraper/utils/blocklist";
+import { startNodeRuntimeMetrics } from "../../lib/node-runtime-metrics";
+import { service } from "../../service";
 import { initializeEngineForcing } from "../../scraper/WebScraper/utils/engine-forcing";
-import { shutdownPubSubLogging } from "../logging/log_job";
+import { runProcessStop } from "../../service/service";
 
 export type WorkerQueue = {
-  getJobToProcess(logger?: any): Promise<NuQJob<any, any> | null>;
-  renewLock(id: string, lock: string, logger?: any): Promise<boolean>;
+  getJobToProcess(
+    logger?: Logger,
+  ): Promise<NuQJob<ScrapeJobData, unknown> | null>;
+  renewLock(id: string, lock: string, logger?: Logger): Promise<boolean>;
   jobFinish(
     id: string,
     lock: string,
-    returnvalue: any | null,
-    logger?: any,
+    returnvalue: unknown,
+    logger?: Logger,
   ): Promise<boolean>;
   jobFail(
     id: string,
     lock: string,
     failedReason: string,
-    logger?: any,
+    logger?: Logger,
   ): Promise<boolean>;
 };
 
@@ -45,7 +51,9 @@ async function withTimeout<T>(
       }),
     ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -59,10 +67,10 @@ export async function runNuqWorker(options: {
   shutdown?: () => void | Promise<void>;
 }) {
   try {
-    await initializeBlocklist();
+    await service.modules.blocklist.init();
     initializeEngineForcing();
     await options.beforeStart?.();
-  } catch (error) {
+  } catch (error: unknown) {
     _logger.error("Failed to initialize NuQ worker", {
       module: options.serviceName,
       error,
@@ -74,6 +82,7 @@ export async function runNuqWorker(options: {
   let shutdownStartedAt: number | undefined;
 
   const app = Express();
+  startNodeRuntimeMetrics();
 
   app.get("/metrics", async (_, res) => {
     const localMetrics = options.metrics ? await options.metrics() : "";
@@ -88,7 +97,7 @@ export async function runNuqWorker(options: {
       } else {
         res.status(500).send("Not OK");
       }
-    } catch (error) {
+    } catch (error: unknown) {
       _logger.warn("NuQ worker health check failed", {
         module: options.serviceName,
         error,
@@ -113,7 +122,9 @@ export async function runNuqWorker(options: {
   });
 
   function shutdown() {
-    if (isShuttingDown) return;
+    if (isShuttingDown) {
+      return;
+    }
     isShuttingDown = true;
     shutdownStartedAt = Date.now();
     _logger.info("NuQ worker stopping after active work", {
@@ -131,9 +142,11 @@ export async function runNuqWorker(options: {
 
     if (job === null) {
       _logger.info("No jobs to process", { module: "nuq/metrics" });
-      await new Promise(resolve => setTimeout(resolve, noJobTimeout));
+      await new Promise<void>(resolve => {
+        setTimeout(resolve, noJobTimeout);
+      });
       if (!config.NUQ_RABBITMQ_URL) {
-        noJobTimeout = Math.min(noJobTimeout * 2, 10000);
+        noJobTimeout = Math.min(noJobTimeout * 2, 10_000);
       }
       continue;
     }
@@ -143,35 +156,42 @@ export async function runNuqWorker(options: {
     const logger = _logger.child({
       module: options.serviceName,
       scrapeId: job.id,
-      zeroDataRetention: job.data?.zeroDataRetention ?? false,
+      zeroDataRetention: storedZeroDataRetention(job.data) ?? false,
     });
+
+    const jobLock = job.lock;
+    if (!jobLock) {
+      logger.warn("Acquired job without lock");
+      continue;
+    }
 
     logger.info("Acquired job");
 
-    const lockRenewInterval = setInterval(async () => {
-      try {
-        logger.info("Renewing lock");
-        if (!(await options.queue.renewLock(job.id, job.lock!, logger))) {
-          logger.warn("Failed to renew lock");
-          clearInterval(lockRenewInterval);
-          return;
+    const lockRenewInterval = setInterval(() => {
+      void (async () => {
+        try {
+          logger.info("Renewing lock");
+          if (!(await options.queue.renewLock(job.id, jobLock, logger))) {
+            logger.warn("Failed to renew lock");
+            clearInterval(lockRenewInterval);
+            return;
+          }
+          logger.info("Renewed lock");
+        } catch (error: unknown) {
+          logger.warn("Failed to renew lock", { error });
         }
-        logger.info("Renewed lock");
-      } catch (error) {
-        logger.warn("Failed to renew lock", { error });
-        clearInterval(lockRenewInterval);
-      }
-    }, 15000);
+      })();
+    }, 15_000);
 
     let processResult:
       | { ok: true; data: Awaited<ReturnType<typeof processJobInternal>> }
-      | { ok: false; error: any };
+      | { ok: false; error: unknown };
 
     const endJobTimer = jobDurationSeconds.startTimer({ type: job.data.mode });
 
     try {
       processResult = { ok: true, data: await processJobInternal(job) };
-    } catch (error) {
+    } catch (error: unknown) {
       processResult = { ok: false, error };
     }
 
@@ -179,9 +199,7 @@ export async function runNuqWorker(options: {
 
     // The job span has ended by now; keep the queue bookkeeping (which records
     // the failure reason) unrecorded for zero-data-retention jobs too.
-    const zeroDataRetention =
-      (job.data as { zeroDataRetention?: boolean } | undefined)
-        ?.zeroDataRetention === true;
+    const zeroDataRetention = storedZeroDataRetention(job.data) === true;
 
     await withZeroDataRetention(zeroDataRetention, async () => {
       if (processResult.ok) {
@@ -189,7 +207,7 @@ export async function runNuqWorker(options: {
         if (
           !(await options.queue.jobFinish(
             job.id,
-            job.lock!,
+            jobLock,
             processResult.data,
             logger,
           ))
@@ -201,7 +219,7 @@ export async function runNuqWorker(options: {
         if (
           !(await options.queue.jobFail(
             job.id,
-            job.lock!,
+            jobLock,
             processResult.error instanceof Error
               ? processResult.error.message
               : typeof processResult.error === "string"
@@ -218,15 +236,21 @@ export async function runNuqWorker(options: {
 
   _logger.info("NuQ worker shutting down", {
     module: options.serviceName,
-    workDrainMs: Date.now() - shutdownStartedAt!,
+    workDrainMs:
+      shutdownStartedAt !== undefined ? Date.now() - shutdownStartedAt : 0,
   });
 
-  server.close(async () => {
-    await options.beforeShutdown?.();
-    await options.shutdown?.();
-    await shutdownPubSubLogging();
-    await shutdownTracing();
-    _logger.info("NuQ worker shut down", { module: options.serviceName });
-    process.exit(0);
+  server.close(() => {
+    void (async () => {
+      try {
+        await options.beforeShutdown?.();
+        await options.shutdown?.();
+      } finally {
+        await runProcessStop(options.serviceName);
+      }
+      await shutdownTracing();
+      _logger.info("NuQ worker shut down", { module: options.serviceName });
+      process.exit(0);
+    })();
   });
 }
